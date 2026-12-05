@@ -19,13 +19,12 @@ use super::params::{CParams, Strategy};
 use super::seqstore::{
     offbase_is_offset, offbase_to_offset, offset_to_offbase, SeqStore, REPCODE1_TO_OFFBASE,
 };
+use crate::simd::{simd_level, Fallback, SimdLevel};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::Neon;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::{Avx2, Sse4_2};
-use fearless_simd::{Fallback, Level};
 use std::ops::Range;
-use std::sync::OnceLock;
 
 mod dms;
 pub use dms::compress_block_dms;
@@ -1551,12 +1550,6 @@ pub fn default_search_method(cp: &CParams) -> SearchMethod {
     }
 }
 
-/// SIMD level of this machine, detected once.
-fn detected_level() -> Level {
-    static LEVEL: OnceLock<Level> = OnceLock::new();
-    *LEVEL.get_or_init(Level::new)
-}
-
 /// The row-finder block loop for one tag-mask implementation, specialised on
 /// `mls` and `rowLog` like C's `ZSTD_FOR_EACH_MLS_ROWLOG` templates.
 #[inline(always)]
@@ -1605,7 +1598,7 @@ fn row_block_scalar<D: DictMode>(
     out: &mut SeqStore,
     depth: u32,
 ) -> usize {
-    row_block::<D, _>(Fallback::new(), ms, src, block, rep, out, depth)
+    row_block::<D, _>(Fallback, ms, src, block, rep, out, depth)
 }
 
 /// [`row_block`] compiled with SSE4.2 enabled, using the SSE tag compare.
@@ -1739,7 +1732,7 @@ fn bt_block_scalar<D: DictMode>(
     out: &mut SeqStore,
     depth: u32,
 ) -> usize {
-    bt_block::<D, _>(Fallback::new(), ms, src, block, rep, out, depth)
+    bt_block::<D, _>(Fallback, ms, src, block, rep, out, depth)
 }
 
 /// [`bt_block`] compiled with AVX2 enabled, using the AVX2 match count.
@@ -1773,7 +1766,7 @@ pub fn compress_block(
     rep: &mut [u32; 3],
     out: &mut SeqStore,
 ) -> usize {
-    compress_block_with(ms, src, block, rep, out, detected_level())
+    compress_block_with(ms, src, block, rep, out, simd_level())
 }
 
 /// The per-block facts every unchecked access in this module rests on: the
@@ -1812,13 +1805,13 @@ fn assert_block_bounds(ms: &MatchState, src: Src, end: usize) {
 /// [`compress_block`] with an explicit match finder and SIMD level. Every
 /// combination produces the same sequences for the same method; the level
 /// only selects the tag-compare and match-count kernels.
-pub fn compress_block_with(
+pub(crate) fn compress_block_with(
     ms: &mut MatchState,
     src: Src,
     block: Block,
     rep: &mut [u32; 3],
     out: &mut SeqStore,
-    level: Level,
+    level: SimdLevel,
 ) -> usize {
     let block = block.range();
     let depth = depth_of(ms.cparams.strategy);
@@ -1842,7 +1835,7 @@ fn dispatch<D: DictMode>(
     rep: &mut [u32; 3],
     out: &mut SeqStore,
     depth: u32,
-    level: Level,
+    level: SimdLevel,
 ) -> usize {
     match ms.search_method {
         SearchMethod::HashChain => hc_block::<D>(ms, src, block, rep, out, depth),
@@ -1850,16 +1843,22 @@ fn dispatch<D: DictMode>(
         // only after detecting its feature set on this CPU.
         SearchMethod::BinaryTree => match level {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Avx2(w) => unsafe { bt_block_avx2::<D>(w, ms, src, block, rep, out, depth) },
+            SimdLevel::Avx2(w) => unsafe { bt_block_avx2::<D>(w, ms, src, block, rep, out, depth) },
             _ => bt_block_scalar::<D>(ms, src, block, rep, out, depth),
         },
         SearchMethod::RowHash => match level {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Sse4_2(w) => unsafe { row_block_sse::<D>(w, ms, src, block, rep, out, depth) },
+            SimdLevel::Sse4_2(w) => unsafe {
+                row_block_sse::<D>(w, ms, src, block, rep, out, depth)
+            },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Avx2(w) => unsafe { row_block_avx2::<D>(w, ms, src, block, rep, out, depth) },
+            SimdLevel::Avx2(w) => unsafe {
+                row_block_avx2::<D>(w, ms, src, block, rep, out, depth)
+            },
             #[cfg(target_arch = "aarch64")]
-            Level::Neon(w) => unsafe { row_block_neon::<D>(w, ms, src, block, rep, out, depth) },
+            SimdLevel::Neon(w) => unsafe {
+                row_block_neon::<D>(w, ms, src, block, rep, out, depth)
+            },
             _ => row_block_scalar::<D>(ms, src, block, rep, out, depth),
         },
     }
@@ -1895,8 +1894,13 @@ pub fn load_prefix(ms: &mut MatchState, src: Src, prefix: EnteredPrefix) {
                     unsafe {
                         let mut next_to_update = ms.next_to_update;
                         let mut t = RowTables::of(ms);
-                        RowSearch::<Fallback, $mls, $row_log>::new(Fallback::new())
-                            .update_internal(&mut t, &mut next_to_update, src, target, false);
+                        RowSearch::<Fallback, $mls, $row_log>::new(Fallback).update_internal(
+                            &mut t,
+                            &mut next_to_update,
+                            src,
+                            target,
+                            false,
+                        );
                         ms.next_to_update = next_to_update;
                     }
                 };
@@ -1969,7 +1973,7 @@ mod tests {
                 block,
                 &mut rep,
                 &mut store,
-                Level::fallback(),
+                SimdLevel::Fallback,
             );
             let anchor = ms.pos(anchor);
             assert!(anchor >= start && anchor <= end);
@@ -2062,35 +2066,18 @@ mod tests {
     fn swar_mask_matches_reference() {
         for (row, tag, head) in random_rows(0x9E37_79B9_7F4A_7C15, 400) {
             assert_eq!(
-                mask_of(Fallback::new(), &row, tag, head),
+                mask_of(Fallback, &row, tag, head),
                 reference_mask(&row, tag, head),
                 "{row:?} tag {tag} head {head}"
             );
         }
     }
 
-    /// Every SIMD level available on this machine besides the fallback, with
-    /// a name for messages. On x86 an AVX2 machine also gets the SSE4.2
-    /// witness so both kernels run.
-    fn simd_levels() -> Vec<(&'static str, Level)> {
-        let mut out = Vec::new();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if std::arch::is_x86_feature_detected!("sse4.2") {
-                // SAFETY: detected just above.
-                out.push(("sse4.2", Level::Sse4_2(unsafe { Sse4_2::new_unchecked() })));
-            }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: detected just above.
-                out.push(("avx2", Level::Avx2(unsafe { Avx2::new_unchecked() })));
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if let Some(w) = Level::new().as_neon() {
-                out.push(("neon", Level::Neon(w)));
-            }
-        }
+    /// Every SIMD kernel set this machine runs, without the fallback. On x86
+    /// an AVX2 machine also gets the SSE4.2 set so both kernels run.
+    fn simd_levels() -> Vec<SimdLevel> {
+        let mut out = SimdLevel::all();
+        out.retain(|l| !matches!(l, SimdLevel::Fallback));
         out
     }
 
@@ -2109,22 +2096,22 @@ mod tests {
         m
     }
 
-    fn mask_of_level(level: Level, row: &[u8], tag: u8, head: u32) -> u64 {
+    fn mask_of_level(level: SimdLevel, row: &[u8], tag: u8, head: u32) -> u64 {
         match level {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Sse4_2(w) => mask_of(w, row, tag, head),
+            SimdLevel::Sse4_2(w) => mask_of(w, row, tag, head),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Avx2(w) => mask_of(w, row, tag, head),
+            SimdLevel::Avx2(w) => mask_of(w, row, tag, head),
             #[cfg(target_arch = "aarch64")]
-            Level::Neon(w) => mask_of(w, row, tag, head * Neon::group_width(row.len() as u32)),
-            _ => mask_of(Fallback::new(), row, tag, head),
+            SimdLevel::Neon(w) => mask_of(w, row, tag, head * Neon::group_width(row.len() as u32)),
+            _ => mask_of(Fallback, row, tag, head),
         }
     }
 
-    fn group_width_of(level: Level, row_entries: u32) -> u32 {
+    fn group_width_of(level: SimdLevel, row_entries: u32) -> u32 {
         match level {
             #[cfg(target_arch = "aarch64")]
-            Level::Neon(_) => Neon::group_width(row_entries),
+            SimdLevel::Neon(_) => Neon::group_width(row_entries),
             _ => {
                 let _ = row_entries;
                 1
@@ -2135,24 +2122,31 @@ mod tests {
     #[test]
     fn simd_masks_match_reference() {
         let levels = simd_levels();
+        let top = simd_level();
         assert!(
-            !levels.is_empty() || matches!(Level::new(), Level::Fallback(_)),
-            "Level::new() found SIMD but simd_levels() has no witness for it"
+            matches!(top, SimdLevel::Fallback)
+                || levels.first().map(std::mem::discriminant) == Some(std::mem::discriminant(&top)),
+            "simd_level() picked a kernel set simd_levels() does not test"
         );
-        for (name, level) in levels {
+        for level in levels {
             for (row, tag, head) in random_rows(0x1234_5678_9ABC_DEF0, 400) {
                 let g = group_width_of(level, row.len() as u32);
                 assert_eq!(
                     mask_of_level(level, &row, tag, head),
                     reference_mask_grouped(&row, tag, head, g),
-                    "{name}: {row:?} tag {tag} head {head}"
+                    "{level:?}: {row:?} tag {tag} head {head}"
                 );
             }
         }
     }
 
     /// Sequences, literals, final repcodes and anchors of every block.
-    fn collect(src: &[u8], cp: CParams, block_size: usize, level: Level) -> (SeqStore, [u32; 3]) {
+    fn collect(
+        src: &[u8],
+        cp: CParams,
+        block_size: usize,
+        level: SimdLevel,
+    ) -> (SeqStore, [u32; 3]) {
         let mut ms = MatchState::new(cp, 0);
         collect_on(&mut ms, src, block_size, level)
     }
@@ -2163,7 +2157,7 @@ mod tests {
         ms: &mut MatchState,
         src: &[u8],
         block_size: usize,
-        level: Level,
+        level: SimdLevel,
     ) -> (SeqStore, [u32; 3]) {
         let mut rep = [1u32, 4, 8];
         let mut all = SeqStore::new();
@@ -2196,7 +2190,7 @@ mod tests {
         let chain = CParams::for_level(7, small.len());
         assert_eq!(default_search_method(&row), SearchMethod::RowHash);
         assert_eq!(default_search_method(&chain), SearchMethod::HashChain);
-        let level = Level::new();
+        let level = simd_level();
         let mut reused = MatchState::new(row, 0);
         let steps: [(&[u8], CParams, Option<SearchMethod>); 5] = [
             (big, row, None),
@@ -2239,7 +2233,7 @@ mod tests {
         let mut cp_b = lazy_params(5, b.len(), Strategy::Greedy, 5);
         cp_b.hash_log = 17;
         cp_b.chain_log = 16;
-        let level = Level::new();
+        let level = simd_level();
         for m in METHODS {
             for (first, cp_first, second, cp_second, continues) in
                 [(&a, cp_a, &b, cp_b, true), (&b, cp_b, &a, cp_a, false)]
@@ -2286,13 +2280,22 @@ mod tests {
         ] {
             let mut cp = CParams::for_level(level_no, srcs.len());
             cp.search_log = search_log;
-            let (want, want_rep) = collect(&srcs, cp, block, Level::fallback());
+            let (want, want_rep) = collect(&srcs, cp, block, SimdLevel::Fallback);
             assert!(!want.seqs.is_empty());
-            for &(name, level) in &levels {
+            for &level in &levels {
                 let (got, got_rep) = collect(&srcs, cp, block, level);
-                assert_eq!(got.seqs, want.seqs, "{name} level {level_no} block {block}");
-                assert_eq!(got.lits, want.lits, "{name} level {level_no} block {block}");
-                assert_eq!(got_rep, want_rep, "{name} level {level_no} block {block}");
+                assert_eq!(
+                    got.seqs, want.seqs,
+                    "{level:?} level {level_no} block {block}"
+                );
+                assert_eq!(
+                    got.lits, want.lits,
+                    "{level:?} level {level_no} block {block}"
+                );
+                assert_eq!(
+                    got_rep, want_rep,
+                    "{level:?} level {level_no} block {block}"
+                );
             }
         }
     }

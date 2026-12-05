@@ -43,10 +43,10 @@
 )]
 
 use crate::constants::ZSTD_WINDOWLOG_MAX;
+use crate::simd::{simd_level, Fallback, SimdLevel};
 use crate::xxhash::Xxh64;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::Avx2;
-use fearless_simd::{Fallback, Level};
 use std::ptr;
 use std::sync::LazyLock;
 
@@ -231,11 +231,11 @@ pub struct DecodeOptions {
 
 impl DecodeOptions {
     /// The SIMD level `simd` picks.
-    fn simd_level(&self) -> Level {
+    fn simd_level(&self) -> SimdLevel {
         if self.simd {
-            Level::new()
+            simd_level()
         } else {
-            Level::fallback()
+            SimdLevel::Fallback
         }
     }
 }
@@ -3258,7 +3258,7 @@ trait BlockSequences {
 /// # Safety
 /// `dst` meets the `Dst` contract.
 unsafe fn execute_with_copies<S: BlockSequences>(
-    simd: Level,
+    simd: SimdLevel,
     offsets: &FSETable,
     seqs: S,
     offset_hist: &mut [u32; 3],
@@ -3280,7 +3280,7 @@ unsafe fn execute_with_copies<S: BlockSequences>(
 /// `dst` meets the `Dst` contract.
 #[inline(always)]
 unsafe fn execute_with<S: BlockSequences>(
-    simd: Level,
+    simd: SimdLevel,
     short: bool,
     seqs: S,
     offset_hist: &mut [u32; 3],
@@ -3297,7 +3297,7 @@ unsafe fn execute_with<S: BlockSequences>(
         // SAFETY: fearless_simd makes an `Avx2` only after detecting AVX2
         // and FMA on this CPU (`Level::new`).
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2(w) => {
+        SimdLevel::Avx2(w) => {
             if short {
                 execute_avx2(
                     Avx2ShortOffsets(w),
@@ -3313,10 +3313,10 @@ unsafe fn execute_with<S: BlockSequences>(
             }
         }
         _ if short => {
-            let w = FallbackShortOffsets(Fallback::new());
+            let w = FallbackShortOffsets(Fallback);
             execute_portable(w, seqs, offset_hist, base, op, window, room)
         }
-        _ => execute_portable(Fallback::new(), seqs, offset_hist, base, op, window, room),
+        _ => execute_portable(Fallback, seqs, offset_hist, base, op, window, room),
     }?;
     let decoded = end - op;
     if decoded > block_size_max {
@@ -4486,7 +4486,7 @@ trait FrameOut {
 struct FrameDecoder {
     stage: Stage,
     scratch: Option<DecoderScratch>,
-    simd: Level,
+    simd: SimdLevel,
     /// When `decode_blocks_parallel` takes blocks to the rayon pool;
     /// `None` if never.
     #[cfg(feature = "parallel")]
@@ -4790,7 +4790,7 @@ fn decode_block(
     scratch: &mut DecoderScratch,
     dict: Option<&DictEntropy>,
     out: &mut impl FrameOut,
-    simd: Level,
+    simd: SimdLevel,
 ) -> Result<(), DecodeError> {
     let (dst, ext) = out.block_dst()?;
     // SAFETY: `block_dst` meets the `Dst` and `ExtHistory` contracts. A raw
@@ -5007,7 +5007,7 @@ unsafe fn decompress_block(
     dict: Option<&DictEntropy>,
     dst: Dst,
     ext: ExtHistory,
-    simd: Level,
+    simd: SimdLevel,
 ) -> Result<usize, DecodeError> {
     let parts = split_block(raw, block_size_max)?;
     let repeat = dict
@@ -6283,7 +6283,7 @@ mod parallel {
             input: Input<'_>,
             frame: &mut Frame,
             out: &mut O,
-            simd: Level,
+            simd: SimdLevel,
             read: &mut usize,
             next: &mut impl FnMut(&mut O) -> bool,
         ) -> Result<Option<bool>, DecodeError> {
@@ -6720,7 +6720,7 @@ mod parallel {
         hist: &mut [u32; 3],
         block_size_max: usize,
         out: &'o mut impl FrameOut,
-        simd: Level,
+        simd: SimdLevel,
     ) -> Result<&'o [u8], DecodeError> {
         let (dst, ext) = out.block_dst()?;
         // SAFETY: `block_dst` meets the `Dst` and `ExtHistory` contracts. A
@@ -6805,7 +6805,7 @@ mod parallel {
         hist: &mut [u32; 3],
         block_size_max: usize,
         dst: Dst,
-        simd: Level,
+        simd: SimdLevel,
     ) -> Result<usize, DecodeError> {
         // Where they are, and whether the offsets are short, is published
         // with the first run.
@@ -7201,7 +7201,7 @@ mod parallel {
         frame: &mut Frame,
         start: FrameStart<'_>,
         out: &mut O,
-        simd: Level,
+        simd: SimdLevel,
         next: &mut impl FnMut(&mut O) -> bool,
         ring: &[Arc<Cell>],
     ) -> (usize, [u32; 3], Result<(), DecodeError>) {
@@ -8011,7 +8011,7 @@ mod parallel {
             n: usize,
             dict: &[u8],
             output: &mut Vec<u8>,
-            simd: Level,
+            simd: SimdLevel,
         ) -> (Result<usize, DecodeError>, [u32; 3]) {
             let block = block_of(n);
             let plan = Plan::Compressed(CompressedPlan {
@@ -8077,11 +8077,7 @@ mod parallel {
         /// offsets.
         #[test]
         fn published_runs_execute_as_the_whole_block() {
-            let mut levels = vec![Level::fallback()];
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if let Level::Avx2(w) = Level::new() {
-                levels.push(Level::Avx2(w));
-            }
+            let levels = SimdLevel::all();
             let every = PUBLISH_EVERY;
             let handoffs = [
                 (false, Claim::After),
@@ -8219,7 +8215,7 @@ mod parallel {
             result: Result<(), DecodeError>,
             (literals_ok, mine, first): (bool, bool, bool),
         ) -> Executed {
-            let simd = Level::new();
+            let simd = simd_level();
             let took = AtomicBool::new(false);
             let cell = Cell::new();
             cell.hand(1, first);
@@ -8261,7 +8257,7 @@ mod parallel {
         /// literals once stage 2 is done, and only if all of it succeeded.
         #[test]
         fn failed_stage2_keeps_its_block_out() {
-            let simd = Level::new();
+            let simd = simd_level();
             let n = 2 * PUBLISH_EVERY + 1;
             let (seqs, literals, _) = echoes(n);
             let fake = Fake {
@@ -9163,11 +9159,11 @@ mod tests {
         assert_eq!(SHORT_OFFSET_SHARE_MIN, 32);
         let of = &SEQ_TABLES[1];
         let codes = Some((of.base, of.bits));
-        let mut levels = vec![(Level::fallback(), "Fallback", "FallbackShortOffsets")];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if let Level::Avx2(w) = Level::new() {
-            levels.push((Level::Avx2(w), "Avx2", "Avx2ShortOffsets"));
-        }
+        let levels = SimdLevel::all().into_iter().map(|level| match level {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            SimdLevel::Avx2(_) => (level, "Avx2", "Avx2ShortOffsets"),
+            _ => (level, "Fallback", "FallbackShortOffsets"),
+        });
         let pick = |level, t: &FSETable| {
             let prefix = Prefix {
                 start: 0,
@@ -9218,11 +9214,7 @@ mod tests {
     fn match_reaches_into_ext_history() {
         let ext: Vec<u8> = (0..64).collect();
         let seg: Vec<u8> = (100..110).collect();
-        let mut levels = vec![Level::fallback()];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if let Level::Avx2(w) = Level::new() {
-            levels.push(Level::Avx2(w));
-        }
+        let levels = SimdLevel::all();
         const OK: Option<&str> = None;
         const FRAME: Option<&str> = Some("Match offset reaches before the frame start");
         const DICT: Option<&str> = Some("Match offset reaches before the dictionary start");
@@ -9309,13 +9301,10 @@ mod tests {
 
     #[test]
     fn copy_match_is_bytewise_copy() {
-        check_copy_match(Fallback::new(), "Fallback");
-        check_copy_match(
-            FallbackShortOffsets(Fallback::new()),
-            "FallbackShortOffsets",
-        );
+        check_copy_match(Fallback, "Fallback");
+        check_copy_match(FallbackShortOffsets(Fallback), "FallbackShortOffsets");
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if let Level::Avx2(w) = Level::new() {
+        if let SimdLevel::Avx2(w) = simd_level() {
             check_copy_match(w, "Avx2");
             check_copy_match(Avx2ShortOffsets(w), "Avx2ShortOffsets");
         }
