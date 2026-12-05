@@ -11,14 +11,16 @@
 
 use super::common::{
     byte, candidate_valid, count_2segments, count_dms, dms_rep_source, hash_ptr,
-    index_overlap_check, prefetch, read32, read64, simd_level, tags_match, tget, tset,
-    write_tagged, MatchCount, Src, HASH_READ_SIZE, K_SEARCH_STRENGTH, SHORT_CACHE_TAG_BITS,
+    index_overlap_check, prefetch, read32, read64, tags_match, tget, tset, write_tagged,
+    MatchCount, Src, HASH_READ_SIZE, K_SEARCH_STRENGTH, SHORT_CACHE_TAG_BITS,
 };
 use super::matchstate::{Block, DictMatchState, EnteredPrefix, MatchState, WINDOW_START_INDEX};
 use super::seqstore::{offset_to_offbase, SeqStore, REPCODE1_TO_OFFBASE};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::simd::SimdLevel;
+use crate::simd::{simd_level, Fallback};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::Avx2;
-use fearless_simd::{Fallback, Level};
 use std::ops::Range;
 
 /// `kStepIncr` of the double-fast strategy: how many positions to search
@@ -569,7 +571,7 @@ pub fn compress_block(
         // SAFETY: fearless_simd constructs the witness only after detecting
         // AVX2 on this CPU.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2(w) => unsafe {
+        SimdLevel::Avx2(w) => unsafe {
             if ext {
                 compress_block_avx2::<true>(w, ms, src, block, rep, out)
             } else {
@@ -590,7 +592,7 @@ fn compress_block_scalar<const EXT: bool>(
     rep: &mut [u32; 3],
     out: &mut SeqStore,
 ) -> usize {
-    compress_block_level::<EXT, _>(Fallback::new(), ms, src, block, rep, out)
+    compress_block_level::<EXT, _>(Fallback, ms, src, block, rep, out)
 }
 
 /// [`compress_block`] compiled with AVX2, counting 32 bytes per step.
@@ -683,7 +685,7 @@ fn compress_block_dms_generic<const MLS: u32>(
     out: &mut SeqStore,
     dms: DictMatchState,
 ) -> usize {
-    let mc = Fallback::new();
+    let mc = Fallback;
     let h_bits_l = ms.cparams.hash_log;
     let h_bits_s = ms.cparams.chain_log;
     let istart = block.start;

@@ -61,14 +61,14 @@ each block ≤ 128 KB decompressed). Blocks can be:
 
 ```toml
 [dependencies]
-rust-zstd = "0.4"
+rust-zstd = "0.5"
 ```
 
 Parallel compression is enabled by default. To disable it (single-threaded, no rayon dependency):
 
 ```toml
 [dependencies]
-rust-zstd = { version = "0.4", default-features = false }
+rust-zstd = { version = "0.5", default-features = false }
 ```
 
 ## API

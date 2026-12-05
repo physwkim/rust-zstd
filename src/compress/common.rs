@@ -2,11 +2,10 @@
 //! `ZSTD_count` and the unaligned little-endian reads of
 //! `zstd_compress_internal.h` / `mem.h` (libzstd 1.5.7).
 
+use crate::simd::Fallback;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::Avx2;
-use fearless_simd::{Fallback, Level};
 use std::marker::PhantomData;
-use std::sync::OnceLock;
 
 /// `HASH_READ_SIZE`: the hash functions read up to 8 bytes.
 pub const HASH_READ_SIZE: usize = 8;
@@ -364,7 +363,7 @@ pub unsafe fn count_across(a_src: Src, a: usize, b_src: Src, b: usize, limit: us
 ///
 /// [`DictMatchState::src_below`]: super::matchstate::DictMatchState::src_below
 #[inline]
-pub unsafe fn count_2segments<M: MatchCount>(
+pub(crate) unsafe fn count_2segments<M: MatchCount>(
     mc: M,
     src: Src,
     ip: usize,
@@ -393,7 +392,7 @@ pub unsafe fn count_2segments<M: MatchCount>(
 /// `src.lo() <= dict.end() <= ip <= i_end <= src.end()` and `dict.lo() <=
 /// m < ip`.
 #[inline]
-pub unsafe fn count_dms<M: MatchCount>(
+pub(crate) unsafe fn count_dms<M: MatchCount>(
     mc: M,
     src: Src,
     ip: usize,
@@ -428,16 +427,10 @@ pub fn dms_rep_source<'a>(
     candidate.then_some(if rep_index < dict.end { dict } else { src })
 }
 
-/// The SIMD level of this machine, detected once (`Level::new`).
-pub fn simd_level() -> Level {
-    static LEVEL: OnceLock<Level> = OnceLock::new();
-    *LEVEL.get_or_init(Level::new)
-}
-
 /// [`count`] for one fearless_simd level. A block compressor is
 /// monomorphized over the implementor and compiled with its target
 /// features, so the choice is made once per block, never per call.
-pub trait MatchCount: Copy {
+pub(crate) trait MatchCount: Copy {
     /// `ZSTD_count`: as [`count`], same result.
     ///
     /// # Safety
@@ -522,22 +515,6 @@ unsafe fn count_avx2(src: Src, a: usize, b: usize, limit: usize) -> usize {
         }
     }
     a - start
-}
-
-/// `ZSTD_count` at `level`: the per-call dispatch of [`MatchCount`], for
-/// callers that are not monomorphized over the level.
-///
-/// # Safety
-/// As [`count`].
-#[inline]
-pub unsafe fn count_with(level: Level, src: Src, a: usize, b: usize, limit: usize) -> usize {
-    match level {
-        // SAFETY: fearless_simd constructs the witness only after detecting
-        // AVX2 on this CPU.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2(w) => w.count(src, a, b, limit),
-        _ => count(src, a, b, limit),
-    }
 }
 
 /// Block-finder test harness shared by the fast and double-fast tests:
@@ -814,6 +791,7 @@ pub mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::SimdLevel;
 
     #[test]
     fn hash_matches_libzstd_formulas() {
@@ -849,17 +827,12 @@ mod tests {
         assert_eq!(h3, h4);
     }
 
-    /// Every [`MatchCount`] level of this CPU and [`count_with`] agree with
-    /// [`count`] for every match length, alignment and `limit` across the
-    /// 8- and 32-byte step boundaries.
+    /// Every [`MatchCount`] level of this CPU agrees with [`count`] for
+    /// every match length, alignment and `limit` across the 8- and 32-byte
+    /// step boundaries.
     #[test]
     fn count_levels_match_scalar() {
-        let mut levels = vec![Level::fallback()];
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: detected just above.
-            levels.push(Level::Avx2(unsafe { Avx2::new_unchecked() }));
-        }
+        let levels = SimdLevel::all();
         let base: Vec<u8> = (0..300u32).map(|i| (i * 131 + 7) as u8).collect();
         for off in [1usize, 3, 8, 31, 32, 33, 100] {
             for n in [
@@ -878,16 +851,21 @@ mod tests {
                     let want = unsafe { count(Src::new(&src, 0, 0), a, a - off, limit) };
                     assert_eq!(want, n.min(limit - a), "off={off} n={n} limit={limit}");
                     for &level in &levels {
-                        // SAFETY: as above.
-                        let got =
-                            unsafe { count_with(level, Src::new(&src, 0, 0), a, a - off, limit) };
+                        let s = Src::new(&src, 0, 0);
+                        // SAFETY: as above; each witness was built after
+                        // detection.
+                        let got = unsafe {
+                            match level {
+                                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                                SimdLevel::Avx2(w) => w.count(s, a, a - off, limit),
+                                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                                SimdLevel::Sse4_2(w) => w.count(s, a, a - off, limit),
+                                #[cfg(target_arch = "aarch64")]
+                                SimdLevel::Neon(w) => w.count(s, a, a - off, limit),
+                                SimdLevel::Fallback => Fallback.count(s, a, a - off, limit),
+                            }
+                        };
                         assert_eq!(got, want, "{level:?} off={off} n={n} limit={limit}");
-                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                        if let Level::Avx2(w) = level {
-                            // SAFETY: as above; `w` was built after detection.
-                            let got = unsafe { w.count(Src::new(&src, 0, 0), a, a - off, limit) };
-                            assert_eq!(got, want, "avx2 off={off} n={n} limit={limit}");
-                        }
                     }
                 }
             }

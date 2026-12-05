@@ -27,7 +27,7 @@ use super::bt::{
     assert_opt_bounds, bt_get_all_matches, bt_get_all_matches_dms, BtDms, Match, ZSTD_OPT_NUM,
     ZSTD_OPT_SIZE,
 };
-use super::common::{simd_level, Src};
+use super::common::Src;
 use super::entropy::Held;
 use super::ldm::RawSeqView;
 use super::matchstate::{Block, DictMatchState, MatchState};
@@ -36,9 +36,9 @@ use super::seqstore::{offset_to_offbase, update_rep, SeqStore};
 use crate::constants::{ll_code, ml_code, LL_BITS, MAX_LL, MAX_ML, MAX_OFF, ML_BITS};
 use crate::constants::{ZSTD_BLOCKSIZE_MAX, ZSTD_MINMATCH};
 use crate::fse::FseCTable;
+use crate::simd::{simd_level, Fallback, SimdLevel};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::Avx2;
-use fearless_simd::{Fallback, Level};
 use std::ops::Range;
 
 const BITCOST_ACCURACY: u32 = 8;
@@ -486,7 +486,7 @@ unsafe fn get_all_matches_scalar<const MLS: u32, const EXT: bool>(
     length_to_beat: u32,
 ) -> u32 {
     bt_get_all_matches::<Fallback, MLS, EXT>(
-        Fallback::new(),
+        Fallback,
         matches,
         ms,
         next_to_update3,
@@ -503,7 +503,8 @@ unsafe fn get_all_matches_scalar<const MLS: u32, const EXT: bool>(
 /// counting 32 bytes per step.
 ///
 /// # Safety
-/// As [`bt_get_all_matches`]; the CPU must support AVX2.
+/// As [`bt_get_all_matches`]; the CPU must have fearless_simd's `Avx2`
+/// level (x86-64-v3), which the witness made here claims.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
@@ -519,7 +520,7 @@ unsafe fn get_all_matches_avx2<const MLS: u32, const EXT: bool>(
     length_to_beat: u32,
 ) -> u32 {
     bt_get_all_matches::<Avx2, MLS, EXT>(
-        Avx2::new_unchecked(),
+        Avx2::assume_supported(),
         matches,
         ms,
         next_to_update3,
@@ -565,7 +566,7 @@ unsafe fn get_all_matches_dms_scalar<const MLS: u32>(
     d: &BtDms,
 ) -> u32 {
     bt_get_all_matches_dms::<Fallback, MLS>(
-        Fallback::new(),
+        Fallback,
         matches,
         ms,
         next_to_update3,
@@ -582,7 +583,8 @@ unsafe fn get_all_matches_dms_scalar<const MLS: u32>(
 /// `ZSTD_btGetAllMatches_dictMatchState_<mls>` compiled with AVX2.
 ///
 /// # Safety
-/// As [`bt_get_all_matches_dms`]; the CPU must support AVX2.
+/// As [`bt_get_all_matches_dms`]; the CPU must have fearless_simd's `Avx2`
+/// level (x86-64-v3), which the witness made here claims.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
@@ -599,7 +601,7 @@ unsafe fn get_all_matches_dms_avx2<const MLS: u32>(
     d: &BtDms,
 ) -> u32 {
     bt_get_all_matches_dms::<Avx2, MLS>(
-        Avx2::new_unchecked(),
+        Avx2::assume_supported(),
         matches,
         ms,
         next_to_update3,
@@ -709,11 +711,11 @@ struct Finders<'a, G = GetAllMatches> {
 /// `ZSTD_selectBtGetAllMatches(ms, dictMode)`: the finder for `mls =
 /// BOUNDED(3, minMatch, 6)` and this CPU's SIMD level, in its `ZSTD_extDict`
 /// variant with `EXT`.
-fn select_get_all_matches<const EXT: bool>(min_match: u32, level: Level) -> GetAllMatches {
+fn select_get_all_matches<const EXT: bool>(min_match: u32, level: SimdLevel) -> GetAllMatches {
     let mls = min_match.clamp(3, 6);
     match level {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2(_) => match mls {
+        SimdLevel::Avx2(_) => match mls {
             3 => get_all_matches_avx2::<3, EXT>,
             4 => get_all_matches_avx2::<4, EXT>,
             5 => get_all_matches_avx2::<5, EXT>,
@@ -804,11 +806,11 @@ fn compress_block_mode<const EXT: bool>(
 
 /// `ZSTD_selectBtGetAllMatches(ms, ZSTD_dictMatchState)`, see
 /// [`select_get_all_matches`].
-fn select_get_all_matches_dms(min_match: u32, level: Level) -> GetAllMatchesDms {
+fn select_get_all_matches_dms(min_match: u32, level: SimdLevel) -> GetAllMatchesDms {
     let mls = min_match.clamp(3, 6);
     match level {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2(_) => match mls {
+        SimdLevel::Avx2(_) => match mls {
             3 => get_all_matches_dms_avx2::<3>,
             4 => get_all_matches_dms_avx2::<4>,
             5 => get_all_matches_dms_avx2::<5>,

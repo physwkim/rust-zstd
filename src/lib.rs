@@ -7,6 +7,7 @@ pub mod constants;
 pub mod decode;
 pub mod fse;
 pub mod huf;
+mod simd;
 mod xxhash;
 
 pub use compress::{

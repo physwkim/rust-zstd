@@ -25,7 +25,7 @@ use crate::compress::matchstate::{Block, DictMatchState, MatchState, WINDOW_STAR
 use crate::compress::seqstore::{
     offbase_is_offset, offbase_to_offset, offset_to_offbase, SeqStore, REPCODE1_TO_OFFBASE,
 };
-use fearless_simd::Fallback;
+use crate::simd::Fallback;
 use std::ops::Range;
 
 /// The attached dictionary as the searches read it (`ms->dictMatchState`).
@@ -145,8 +145,7 @@ impl<const MLS: u32> Search for HcDmsSearch<'_, MLS> {
             // SAFETY: `m + 4 <= d.dict.end() < ip + 4 <= iend`.
             unsafe {
                 if read32(d.dict, m) == read32(src, ip) {
-                    current_ml =
-                        count_2segments(Fallback::new(), src, ip + 4, iend, d.dict, m + 4) + 4;
+                    current_ml = count_2segments(Fallback, src, ip + 4, iend, d.dict, m + 4) + 4;
                 }
             }
             // save best solution
@@ -333,8 +332,7 @@ impl<M: TagMask + MatchCount, const MLS: u32, const ROW_LOG: u32> Search
             // SAFETY: `m + 4 <= d.dict.end() < ip + 4 <= iend`.
             unsafe {
                 if read32(d.dict, m) == read32(src, ip) {
-                    current_ml =
-                        count_2segments(Fallback::new(), src, ip + 4, iend, d.dict, m + 4) + 4;
+                    current_ml = count_2segments(Fallback, src, ip + 4, iend, d.dict, m + 4) + 4;
                 }
             }
             if current_ml > ml {
@@ -533,7 +531,7 @@ impl<M: MatchCount, const MLS: u32> BtDmsSearch<'_, M, MLS> {
             let mut match_length = common_smaller.min(common_larger);
             let m = dict_match_index + d.delta;
             match_length += count_2segments(
-                Fallback::new(),
+                Fallback,
                 src,
                 ip + match_length,
                 iend,
@@ -631,7 +629,7 @@ fn lazy_dms_generic<S: Search>(
     mut search: S,
     dict: Src,
 ) -> usize {
-    let mc = Fallback::new();
+    let mc = Fallback;
     let depth = depth_of(ms.cparams.strategy);
     let istart = block.start;
     let iend = block.end;
@@ -887,7 +885,7 @@ fn hc_row_bt_dms(
     macro_rules! row {
         ($mls:literal, $row_log:literal) => {
             go!(RowDmsSearch::<Fallback, $mls, $row_log> {
-                row: RowSearch::new(Fallback::new()),
+                row: RowSearch::new(Fallback),
                 d,
             })
         };
@@ -900,7 +898,7 @@ fn hc_row_bt_dms(
         },
         SearchMethod::BinaryTree => {
             let p = BtParams::of(ms);
-            let count = Fallback::new();
+            let count = Fallback;
             match mls_of(&ms.cparams) {
                 4 => go!(BtDmsSearch::<_, 4> {
                     bt: BtSearch { count, p },

@@ -21,7 +21,7 @@ use super::common::{
 };
 use super::matchstate::{DictMatchState, EnteredPrefix, MatchState, WINDOW_START_INDEX};
 use super::seqstore::{offset_to_offbase, repcode_to_offbase, ZSTD_REP_NUM};
-use fearless_simd::Fallback;
+use crate::simd::Fallback;
 
 /// `ZSTD_OPT_NUM`: positions of one optimal-parser series.
 pub const ZSTD_OPT_NUM: usize = 1 << 12;
@@ -873,7 +873,7 @@ pub fn update_tree(ms: &mut MatchState, src: Src, ip: usize, iend: usize) {
         "update_tree target {ip} closer than HASH_READ_SIZE to {iend}"
     );
     assert_tree_bounds(ms, src, iend);
-    let m = Fallback::new();
+    let m = Fallback;
     // SAFETY: the bounds were just asserted.
     unsafe {
         match super::lazy::mls_of(&ms.cparams) {
@@ -979,12 +979,12 @@ mod tests {
         assert_tree_bounds(&ms, v, end);
         // SAFETY: bounds asserted; 1000 + 8 <= end.
         unsafe {
-            update_tree_internal::<_, 4>(Fallback::new(), &mut ms, v, p1001, end);
+            update_tree_internal::<_, 4>(Fallback, &mut ms, v, p1001, end);
             assert_eq!(ms.next_to_update, p1001);
             // Position 1001 matches 1000 for 1999 bytes (up to 2999), so
             // the match ends at 1000 + 1999 and the next 1990 positions are
             // skipped.
-            let forward = insert_bt1::<_, 4>(Fallback::new(), &mut ms, v, p1001, end, p1001);
+            let forward = insert_bt1::<_, 4>(Fallback, &mut ms, v, p1001, end, p1001);
             assert_eq!(forward, 1000 + 1999 - (1001 + 8));
         }
     }
@@ -1005,8 +1005,8 @@ mod tests {
         assert_tree_bounds(&ms, v, end);
         // SAFETY: bounds asserted.
         unsafe {
-            update_tree_internal::<_, 4>(Fallback::new(), &mut ms, v, b, end);
-            let forward = insert_bt1::<_, 4>(Fallback::new(), &mut ms, v, b, end, b);
+            update_tree_internal::<_, 4>(Fallback, &mut ms, v, b, end);
+            let forward = insert_bt1::<_, 4>(Fallback, &mut ms, v, b, end, b);
             // The match at `a` ends at `a + 1000` (or a little later by
             // chance), far below `b + 9`: only the 384-rule applies.
             assert_eq!(forward, 192);
