@@ -308,10 +308,9 @@ fn take_output(buf: &mut Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// The one-shot driver (ZSTD_decompressMultiFrame): decode the frames of
-/// `data`, whole, each from `dict` if given, onto the end of `output`,
-/// with `dec`, which stands between frames: a fresh one for `decompress`,
-/// a `Decompressor`'s own for its `decompress`.
+/// `decode_frames` onto the end of `output`, with `dec`, which stands
+/// between frames: a fresh one for `decompress`, a `Decompressor`'s own for
+/// its `decompress`.
 fn decompress_frames(
     dec: &mut FrameDecoder,
     data: &[u8],
@@ -326,6 +325,31 @@ fn decompress_frames(
         },
         dict: dict.map_or(&[], DecodeDict::content),
     };
+    decode_frames(dec, data, dict, &mut out)
+}
+
+/// The output of the one-shot driver, which takes each frame once its
+/// header is in.
+trait OneShotOut: FrameOut {
+    /// Take `frame`, just started: `input` is the rest of the input from
+    /// its header on, which takes its first `header_len` bytes. An error
+    /// fails the decode there.
+    fn frame_started(
+        &mut self,
+        frame: &Frame,
+        input: &[u8],
+        header_len: usize,
+    ) -> Result<(), DecodeError>;
+}
+
+/// The one-shot driver (ZSTD_decompressMultiFrame): decode the frames of
+/// `data`, whole, each from `dict` if given, into `out`, with `dec`.
+fn decode_frames<O: OneShotOut>(
+    dec: &mut FrameDecoder,
+    data: &[u8],
+    dict: Option<&DecodeDict>,
+    out: &mut O,
+) -> Result<(), DecodeError> {
     let mut pos = 0usize;
     loop {
         let rest = &data[pos..];
@@ -336,24 +360,20 @@ fn decompress_frames(
         if len > rest.len() {
             return dec.end_of_input(rest);
         }
-        if dec.process(&rest[..len], &mut out, dict)? != Event::FrameStarted {
+        if dec.process(&rest[..len], out, dict)? != Event::FrameStarted {
             pos += len;
             continue;
         }
-        pos += len;
         let (frame, _) = dec.frame_start();
-        reserve_frame(out.output, frame, &data[pos..])?;
+        out.frame_started(frame, rest, len)?;
+        pos += len;
         #[cfg(feature = "parallel")]
         {
             let mut read = 0;
-            let decoded = dec.decode_blocks_parallel(
-                &data[pos..],
-                dict,
-                &mut out,
-                usize::MAX,
-                &mut read,
-                |_| true,
-            );
+            let decoded =
+                dec.decode_blocks_parallel(&data[pos..], dict, out, usize::MAX, &mut read, |_| {
+                    true
+                });
             pos += read;
             decoded?;
         }
@@ -3097,6 +3117,7 @@ fn build_sequence_table(
 enum SeqError {
     NotEnoughLiterals,
     BlockTooLarge,
+    DstTooSmall,
     OffsetTooFar,
     OffsetBeforeDict,
     OffsetPastWindow,
@@ -3108,6 +3129,7 @@ fn seq_error_message(e: SeqError) -> DecodeError {
     match e {
         SeqError::NotEnoughLiterals => "Sequence needs more literals than the block has".into(),
         SeqError::BlockTooLarge => "Block content exceeds block size limit".into(),
+        SeqError::DstTooSmall => DST_TOO_SMALL.into(),
         SeqError::OffsetTooFar => "Match offset reaches before the frame start".into(),
         SeqError::OffsetBeforeDict => "Match offset reaches before the dictionary start".into(),
         SeqError::OffsetPastWindow => "Match offset exceeds Window_Size".into(),
@@ -3130,11 +3152,13 @@ impl Prefix {
     /// end. All of the frame's history is in it (`ExtHistory::NONE`).
     fn dst(self, output: &mut Vec<u8>, room: usize) -> Dst {
         output.reserve(room);
+        let op = output.len() - self.start;
         Dst {
             // SAFETY: `start` is at most `output.len()`.
             base: unsafe { output.as_mut_ptr().add(self.start) },
-            op: output.len() - self.start,
+            op,
             window: self.window,
+            end: op + room,
         }
     }
 }
@@ -3143,17 +3167,35 @@ impl Prefix {
 /// starts at `base` (libzstd's `prefixStart`) and holds the `op` bytes
 /// before the block. A match reaches back at most `window` bytes,
 /// Window_Size (`Prefix`), through the segment and then its
-/// `ExtHistory`.
+/// `ExtHistory`. The block and every write of its copies, overshoot
+/// included, stay before `end` (libzstd's `oend`).
 ///
-/// Users of a `Dst` rely on: `base..base + op` is initialized, and
-/// `base + op..base + op + MAX_BLOCK_SIZE + WILDCOPY_OVERLENGTH` is valid
-/// for writes in the allocation of `base`.
+/// Users of a `Dst` rely on: `op <= end`, `base..base + op` is
+/// initialized, and `base + op..base + end` is valid for writes in the
+/// allocation of `base`.
 #[derive(Clone, Copy)]
 struct Dst {
     base: *mut u8,
     op: usize,
     window: usize,
+    end: usize,
 }
+
+impl Dst {
+    /// Where a block of `len` bytes that writes nothing past them, a raw or
+    /// RLE block or literals without sequences, starts, or an error if they
+    /// do not fit before `end`.
+    fn exact(&self, len: usize) -> Result<*mut u8, DecodeError> {
+        if len > self.end - self.op {
+            return Err(DST_TOO_SMALL.into());
+        }
+        // SAFETY: `op <= end`, within the allocation of `base`.
+        Ok(unsafe { self.base.add(self.op) })
+    }
+}
+
+/// libzstd's dstSize_tooSmall.
+const DST_TOO_SMALL: &str = "Destination buffer is too small";
 
 /// Output of the frame that precedes a `Dst`'s segment and lies apart from
 /// it: the `len` bytes that end at `end` (libzstd's `virtualStart` to
@@ -3245,23 +3287,36 @@ unsafe fn execute_with<S: BlockSequences>(
     block_size_max: usize,
     dst: Dst,
 ) -> Result<usize, DecodeError> {
-    let Dst { base, op, window } = dst;
+    let Dst {
+        base,
+        op,
+        window,
+        end: room,
+    } = dst;
     let end = match simd {
         // SAFETY: fearless_simd makes an `Avx2` only after detecting AVX2
         // and FMA on this CPU (`Level::new`).
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Level::Avx2(w) => {
             if short {
-                execute_avx2(Avx2ShortOffsets(w), seqs, offset_hist, base, op, window)
+                execute_avx2(
+                    Avx2ShortOffsets(w),
+                    seqs,
+                    offset_hist,
+                    base,
+                    op,
+                    window,
+                    room,
+                )
             } else {
-                execute_avx2(w, seqs, offset_hist, base, op, window)
+                execute_avx2(w, seqs, offset_hist, base, op, window, room)
             }
         }
         _ if short => {
             let w = FallbackShortOffsets(Fallback::new());
-            execute_portable(w, seqs, offset_hist, base, op, window)
+            execute_portable(w, seqs, offset_hist, base, op, window, room)
         }
-        _ => execute_portable(Fallback::new(), seqs, offset_hist, base, op, window),
+        _ => execute_portable(Fallback::new(), seqs, offset_hist, base, op, window, room),
     }?;
     let decoded = end - op;
     if decoded > block_size_max {
@@ -3274,10 +3329,10 @@ unsafe fn execute_with<S: BlockSequences>(
     Ok(end)
 }
 
-/// `seqs.execute` into the `Dst` of `base`, `op` and `window`. The fields
-/// come apart so that they arrive in registers: passed as one `Dst`, by
-/// reference, the AVX2 short-offset loop ran 6% more instructions
-/// (words_1M L1).
+/// `seqs.execute` into the `Dst` of `base`, `op`, `window` and `end`. The
+/// fields come apart so that they arrive in registers: passed as one
+/// `Dst`, by reference, the AVX2 short-offset loop ran 6% more
+/// instructions (words_1M L1).
 ///
 /// # Safety
 /// The `Dst` meets its contract.
@@ -3289,8 +3344,15 @@ unsafe fn execute_portable<W: WildCopy, S: BlockSequences>(
     base: *mut u8,
     op: usize,
     window: usize,
+    end: usize,
 ) -> Result<usize, DecodeError> {
-    seqs.execute(w, offset_hist, Dst { base, op, window })
+    let dst = Dst {
+        base,
+        op,
+        window,
+        end,
+    };
+    seqs.execute(w, offset_hist, dst)
 }
 
 /// `execute_portable` compiled with AVX2.
@@ -3307,8 +3369,15 @@ unsafe fn execute_avx2<W: WildCopy, S: BlockSequences>(
     base: *mut u8,
     op: usize,
     window: usize,
+    end: usize,
 ) -> Result<usize, DecodeError> {
-    seqs.execute(w, offset_hist, Dst { base, op, window })
+    let dst = Dst {
+        base,
+        op,
+        window,
+        end,
+    };
+    seqs.execute(w, offset_hist, dst)
 }
 
 /// A compressed block's sequences section after its tables, with the
@@ -3361,10 +3430,11 @@ impl BlockSequences for ExtSeqInput<'_> {
 }
 
 /// Execute the block's sequences into `dst` from `dst.op` on. Returns the
-/// block's end, at most `dst.op + MAX_BLOCK_SIZE`, with every byte of
-/// `dst.op..end` written; bytes past `end` may have been written too, and
-/// nothing before `dst.op` is. Matches reach into `ext` only when `EXT`;
-/// otherwise they stop at the segment (`exec_sequence`).
+/// block's end, at most `dst.op + MAX_BLOCK_SIZE` and `dst.end`, with every
+/// byte of `dst.op..end` written; bytes past `end`, before `dst.end`, may
+/// have been written too, and nothing before `dst.op` is. Matches reach
+/// into `ext` only when `EXT`; otherwise they stop at the segment
+/// (`exec_sequence`).
 ///
 /// # Safety
 /// `dst` meets the `Dst` contract, and `ext` the `ExtHistory` one when
@@ -3377,11 +3447,7 @@ unsafe fn run_sequences<W: WildCopy, const EXT: bool>(
     offset_hist: &mut [u32; 3],
     dst: Dst,
 ) -> Result<usize, DecodeError> {
-    let Dst {
-        base: out,
-        op,
-        window,
-    } = dst;
+    let out = dst.base;
     let SeqInput {
         num_sequences,
         bit_stream,
@@ -3404,7 +3470,6 @@ unsafe fn run_sequences<W: WildCopy, const EXT: bool>(
         return Err("FSE table is uninitialized".into());
     }
     let literals_len = literals.len() - WILDCOPY_OVERLENGTH;
-    let oend = op + MAX_BLOCK_SIZE;
 
     let mut br = BitDStream::new(bit_stream)?;
     // ZSTD_initFseState: LL, OF, ML order, each followed by a reload.
@@ -3426,24 +3491,14 @@ unsafe fn run_sequences<W: WildCopy, const EXT: bool>(
         ],
     };
     let lit_start = literals.as_ptr();
-    // SAFETY: `op <= oend` are within the writable range of the function
-    // contract and `literals_len < literals.len()`, so every pointer below
-    // stays inside its buffer.
-    let mut cur = unsafe {
-        SeqCursor {
-            op: out.add(op),
-            lit: lit_start,
-        }
+    // SAFETY: `dst.op <= dst.end`, within the writable range of the
+    // function contract, and `literals` ends with `WILDCOPY_OVERLENGTH`
+    // bytes of slack.
+    let mut cur = SeqCursor {
+        op: out.add(dst.op),
+        lit: lit_start,
     };
-    let lim = unsafe {
-        SeqLimits {
-            oend_w: out.add(oend),
-            lit_limit: lit_start.add(literals_len),
-            prefix: out,
-            ext,
-            window,
-        }
-    };
+    let lim = SeqLimits::new(dst, literals, ext);
 
     for _ in 1..num_sequences {
         let (ll, ml, offset) = decode_sequence(&mut br, &mut st, ll_dt, ml_dt, of_dt, false);
@@ -3463,11 +3518,10 @@ unsafe fn run_sequences<W: WildCopy, const EXT: bool>(
 
     // Last literals segment.
     let rest = literals_len - lit_pos;
-    if op + rest > oend {
-        return Err(seq_error_message(SeqError::BlockTooLarge));
-    }
-    // SAFETY: `op + rest <= oend` is writable per the function contract,
-    // and `lit_pos + rest == literals_len <= literals.len()`.
+    lim.fits(out as usize + op + rest)
+        .map_err(seq_error_message)?;
+    // SAFETY: `op + rest` is within `lim.oend`, writable per the function
+    // contract, and `lit_pos + rest == literals_len <= literals.len()`.
     ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), out.add(op), rest);
     op += rest;
 
@@ -3485,24 +3539,71 @@ struct SeqState {
 
 /// Where the next sequence writes its output and reads its literals.
 ///
-/// Invariant: `op <= SeqLimits::oend_w` and `lit <= SeqLimits::lit_limit`
-/// of the limits it is executed against, so both point into their buffers.
+/// Invariant: `op <= SeqLimits::oend` and `lit <= SeqLimits::lit_limit` of
+/// the limits it is executed against, so both point into their buffers.
 struct SeqCursor {
     op: *mut u8,
     lit: *const u8,
 }
 
-/// Bounds of one block's sequence execution: the output limit less
-/// `WILDCOPY_OVERLENGTH`, the literals end less `WILDCOPY_OVERLENGTH`, and
-/// how far back a match may copy from: the current segment's first byte,
-/// then the history before it, and Window_Size (`Dst`).
+/// Bounds of one block's sequence execution: where its output must end,
+/// and where copies in wide chunks may run to, the literals end less
+/// `WILDCOPY_OVERLENGTH`, and how far back a match may copy from: the
+/// current segment's first byte, then the history before it, and
+/// Window_Size (`Dst`).
 #[derive(Clone, Copy)]
 struct SeqLimits {
+    /// A sequence that ends by here is copied in wide chunks, which
+    /// overshoot it by less than `WILDCOPY_OVERLENGTH` bytes: `oend`, or
+    /// `WILDCOPY_OVERLENGTH` bytes before the `Dst`'s end if that comes
+    /// first. Past it, `exec_sequence_end` copies.
     oend_w: *mut u8,
+    /// The block's output ends by here: `MAX_BLOCK_SIZE` bytes past its
+    /// start, or the `Dst`'s end if that comes first.
+    oend: *mut u8,
+    /// The error of output past `oend`: `BlockTooLarge`, or `DstTooSmall`
+    /// where `oend` is the `Dst`'s end.
+    past_oend: SeqError,
     lit_limit: *const u8,
     prefix: *mut u8,
     ext: ExtHistory,
     window: usize,
+}
+
+impl SeqLimits {
+    /// The limits of a block decoded into `dst` with `literals`, followed
+    /// by `WILDCOPY_OVERLENGTH` bytes of slack, after history `ext`.
+    ///
+    /// # Safety
+    /// `dst` meets the `Dst` contract, and `literals` has the slack.
+    #[inline(always)]
+    unsafe fn new(dst: Dst, literals: &[u8], ext: ExtHistory) -> SeqLimits {
+        let block_end = dst.op + MAX_BLOCK_SIZE;
+        let (oend, past_oend) = if dst.end < block_end {
+            (dst.end, SeqError::DstTooSmall)
+        } else {
+            (block_end, SeqError::BlockTooLarge)
+        };
+        let oend_w = oend.min(dst.end.saturating_sub(WILDCOPY_OVERLENGTH));
+        SeqLimits {
+            oend_w: dst.base.add(oend_w),
+            oend: dst.base.add(oend),
+            past_oend,
+            lit_limit: literals.as_ptr().add(literals.len() - WILDCOPY_OVERLENGTH),
+            prefix: dst.base,
+            ext,
+            window: dst.window,
+        }
+    }
+
+    /// Whether output that ends at address `end` is within `oend`.
+    #[inline(always)]
+    fn fits(&self, end: usize) -> Result<(), SeqError> {
+        if end > self.oend as usize {
+            return Err(self.past_oend);
+        }
+        Ok(())
+    }
 }
 
 /// Decode one sequence (ZSTD_decodeSequence): literal length, match
@@ -3625,7 +3726,7 @@ fn exec_sequence<W: WildCopy, const EXT: bool>(
         return Err(SeqError::NotEnoughLiterals);
     }
     if o_match_end > lim.oend_w as usize {
-        return Err(SeqError::BlockTooLarge);
+        return exec_sequence_end::<W, EXT>(w, cur, lim, ll, ml, offset);
     }
     // Rejects offset 0 as well (it wraps to usize::MAX).
     if offset.wrapping_sub(1) >= o_lit_end - lim.prefix as usize {
@@ -3706,6 +3807,80 @@ fn exec_sequence_past_window<W: WildCopy>(
         ..*lim
     };
     exec_sequence::<W, true>(w, cur, &lim, ll, ml, offset)
+}
+
+/// `exec_sequence` for a sequence that ends past `lim.oend_w`
+/// (ZSTD_execSequenceEnd): past `lim.oend` it fails, and otherwise nothing
+/// is written past its end, copies in wide chunks running only up to
+/// `lim.oend_w`. `exec_sequence` has checked its offset against
+/// Window_Size and its literals.
+#[cold]
+#[inline(never)]
+fn exec_sequence_end<W: WildCopy, const EXT: bool>(
+    w: W,
+    cur: &mut SeqCursor,
+    lim: &SeqLimits,
+    ll: usize,
+    ml: usize,
+    offset: usize,
+) -> Result<(), SeqError> {
+    let (op, lit) = (cur.op, cur.lit);
+    // As in `exec_sequence`, the sums cannot wrap.
+    let o_lit_end = op as usize + ll;
+    lim.fits(o_lit_end + ml)?;
+    let avail = o_lit_end - lim.prefix as usize;
+    // How many bytes before the end of `lim.ext` the match starts, 0 if it
+    // starts in the segment.
+    let back = if offset.wrapping_sub(1) < avail {
+        0
+    } else if !EXT || offset == 0 {
+        return Err(SeqError::OffsetTooFar);
+    } else if offset - avail > lim.ext.len {
+        return Err(if lim.ext.dict {
+            SeqError::OffsetBeforeDict
+        } else {
+            SeqError::OffsetTooFar
+        });
+    } else {
+        offset - avail
+    };
+    // SAFETY: `op..o_lit_end + ml` is within `lim.oend`, so writable (the
+    // `Dst` contract), and the literals are within theirs, in another
+    // buffer. A match that starts `back` bytes before the end of `lim.ext`
+    // takes its first bytes from there, which may share a buffer with the
+    // segment (`exec_sequence_ext`); the rest starts `offset` bytes back
+    // in the segment, all of them written. Copied in wide chunks only up
+    // to `lim.oend_w`, its overshoot stays within `lim.oend_w +
+    // WILDCOPY_OVERLENGTH`, at most the `Dst`'s end, and the bytes after
+    // are copied one at a time, in order, over what it wrote there.
+    unsafe {
+        ptr::copy_nonoverlapping(lit, op, ll);
+        cur.lit = lit.add(ll);
+        let mut dst = op.add(ll);
+        let mut len = ml;
+        if back != 0 {
+            let head = back.min(ml);
+            ptr::copy(lim.ext.end.sub(back), dst, head);
+            dst = dst.add(head);
+            len -= head;
+        }
+        if len != 0 {
+            let src = dst.sub(offset);
+            if offset >= len {
+                ptr::copy_nonoverlapping(src, dst, len);
+            } else {
+                let wide = (lim.oend_w as usize).saturating_sub(dst as usize).min(len);
+                if wide != 0 {
+                    w.copy_match(dst, offset, wide, dst as usize - lim.prefix as usize);
+                }
+                for i in wide..len {
+                    *dst.add(i) = *src.add(i);
+                }
+            }
+        }
+        cur.op = op.add(ll + ml);
+    }
+    Ok(())
 }
 
 /// Copy `ll` literals from `lit` to `op`, overshooting by up to 31 bytes.
@@ -4282,7 +4457,8 @@ impl Frame {
 
 /// Where a `FrameDecoder` decodes frames to: for `decompress`, the output
 /// `Vec` (`VecOut`); for `Decompressor`, its window's round buffer
-/// (`RingOut`).
+/// (`RingOut`), or for its `decompress_to_slice` the caller's slice
+/// (`SliceOut`).
 trait FrameOut {
     /// Make ready for a frame whose matches reach at most `window` bytes
     /// back, and which decodes to `content_size` bytes if that is known.
@@ -4618,19 +4794,18 @@ fn decode_block(
 ) -> Result<(), DecodeError> {
     let (dst, ext) = out.block_dst()?;
     // SAFETY: `block_dst` meets the `Dst` and `ExtHistory` contracts. A raw
-    // or RLE block decodes to at most `block_size_max <= MAX_BLOCK_SIZE`
-    // bytes (`parse_block_header`), within the room `Dst` has, from input
-    // apart from it; on success each arm wrote the block up to `end`.
+    // or RLE block is written where `Dst::exact` finds room for it, from
+    // input apart from it; on success each arm wrote the block up to `end`.
     let bytes = unsafe {
-        let at = dst.base.add(dst.op);
         let end = match block.block_type {
             BlockType::Raw => {
+                let at = dst.exact(content.len())?;
                 ptr::copy_nonoverlapping(content.as_ptr(), at, content.len());
                 dst.op + content.len()
             }
             BlockType::RLE => {
                 let len = block.decompressed_size as usize;
-                ptr::write_bytes(at, content[0], len);
+                ptr::write_bytes(dst.exact(len)?, content[0], len);
                 dst.op + len
             }
             BlockType::Compressed => {
@@ -4675,6 +4850,17 @@ impl FrameOut for VecOut<'_> {
         // `Prefix::dst` reserved.
         self.output.set_len(self.prefix.start + end);
         &self.output[start..]
+    }
+}
+
+impl OneShotOut for VecOut<'_> {
+    fn frame_started(
+        &mut self,
+        frame: &Frame,
+        input: &[u8],
+        header_len: usize,
+    ) -> Result<(), DecodeError> {
+        reserve_frame(self.output, frame, &input[header_len..])
     }
 }
 
@@ -4858,10 +5044,9 @@ unsafe fn decompress_block(
         if !raw.is_empty() {
             return Err(format!("Extra bits remaining: {} bits", raw.len() as isize * 8).into());
         }
-        // `split_block` held the literals to `block_size_max`, within the
-        // room `dst` has.
         let literals = &workspace.literals_buffer[..literals_len];
-        ptr::copy_nonoverlapping(literals.as_ptr(), dst.base.add(dst.op), literals.len());
+        let at = dst.exact(literals.len())?;
+        ptr::copy_nonoverlapping(literals.as_ptr(), at, literals.len());
         Ok(dst.op + literals.len())
     }
 }
@@ -6539,20 +6724,18 @@ mod parallel {
     ) -> Result<&'o [u8], DecodeError> {
         let (dst, ext) = out.block_dst()?;
         // SAFETY: `block_dst` meets the `Dst` and `ExtHistory` contracts. A
-        // raw or RLE block decodes to at most `block_size_max <=
-        // MAX_BLOCK_SIZE` bytes (`parse_block_header`), and literals
-        // without sequences too (`split_block`), within the room `Dst` has,
-        // from input apart from it; on success each arm wrote the block up
-        // to `end`.
+        // raw or RLE block, or literals without sequences, is written where
+        // `Dst::exact` finds room for it, from input apart from it; on
+        // success each arm wrote the block up to `end`.
         unsafe {
-            let at = dst.base.add(dst.op);
             let end = match plan {
                 Plan::Raw(content) => {
+                    let at = dst.exact(content.len())?;
                     ptr::copy_nonoverlapping(content.as_ptr(), at, content.len());
                     dst.op + content.len()
                 }
                 Plan::Rle(byte, len) => {
-                    ptr::write_bytes(at, *byte, *len);
+                    ptr::write_bytes(dst.exact(*len)?, *byte, *len);
                     dst.op + len
                 }
                 Plan::Compressed(cp) => {
@@ -6568,8 +6751,10 @@ mod parallel {
                         Err(e) => Err(e),
                         Ok(()) if num == 0 => {
                             let len = lits.literals.len() - WILDCOPY_OVERLENGTH;
-                            ptr::copy_nonoverlapping(lits.literals.as_ptr(), at, len);
-                            Ok(dst.op + len)
+                            dst.exact(len).map(|at| {
+                                ptr::copy_nonoverlapping(lits.literals.as_ptr(), at, len);
+                                dst.op + len
+                            })
                         }
                         Ok(()) => {
                             let runs = PublishedRuns { cell, ticket, num };
@@ -6748,13 +6933,7 @@ mod parallel {
             op: out.add(dst.op),
             lit,
         };
-        let lim = SeqLimits {
-            oend_w: out.add(dst.op + MAX_BLOCK_SIZE),
-            lit_limit: lit.add(literals.len() - WILDCOPY_OVERLENGTH),
-            prefix: out,
-            ext,
-            window: dst.window,
-        };
+        let lim = SeqLimits::new(dst, literals, ext);
         let mut at = 0;
         while at < runs.num {
             let end = runs.ready(at)?;
@@ -6768,9 +6947,8 @@ mod parallel {
         }
         // Last literals; both cursors only advanced within their buffers.
         let rest = lim.lit_limit as usize - cur.lit as usize;
-        if cur.op as usize + rest > lim.oend_w as usize {
-            return Err(seq_error_message(SeqError::BlockTooLarge));
-        }
+        lim.fits(cur.op as usize + rest)
+            .map_err(seq_error_message)?;
         ptr::copy_nonoverlapping(cur.lit, cur.op, rest);
         // All published, with the last.
         *offset_hist = base.hist(runs.cell.published.end());
@@ -9089,6 +9267,7 @@ mod tests {
                         base: out.as_mut_ptr(),
                         op: out.len(),
                         window,
+                        end: out.len() + MAX_BLOCK_SIZE + WILDCOPY_OVERLENGTH,
                     };
                     let history = ExtHistory {
                         end: ext.as_ptr_range().end,

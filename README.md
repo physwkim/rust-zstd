@@ -119,7 +119,7 @@ for input in inputs {
 }
 ```
 
-`Decompressor::decompress_into(&frame, &mut buf)` reuses the output buffer too, avoiding the per-call allocation.
+`Decompressor::decompress_into(&frame, &mut buf)` reuses the output buffer too, avoiding the per-call allocation. `Decompressor::decompress_to_slice(&frame, &mut dst)` decodes straight into a slice of fixed length and returns the content length, as `ZSTD_decompressDCtx` does with `dstCapacity`.
 
 ### Streaming
 

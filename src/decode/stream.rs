@@ -30,7 +30,8 @@ use std::io::{self, Read};
 /// functions of those names do, and keep its tables and buffers for the
 /// next call (ZSTD_decompressDCtx, ZSTD_decompress_usingDDict);
 /// `decompress_into` and `decompress_into_with_dict` decode into a buffer
-/// the caller keeps too.
+/// the caller keeps too, and `decompress_to_slice` into a slice of fixed
+/// length.
 pub struct Decompressor {
     dec: FrameDecoder,
     /// The Window_Size above which `decompress_stream` refuses a frame
@@ -108,7 +109,8 @@ impl Decompressor {
     /// room for its Frame_Content_Size. `0` restores the default, the limit
     /// of a new ZSTD_DCtx: `(1 << 27) + 1`, one byte past `log` 27. One-shot
     /// decoding (`decompress` and the like) takes no window buffer and no
-    /// limit, as ZSTD_decompressDCtx.
+    /// limit, as ZSTD_decompressDCtx, but for `decompress_to_slice`, which
+    /// takes no window buffer and gives `decompress_stream`'s verdict.
     ///
     /// The limit holds from the next frame header `decompress_stream`
     /// completes: a frame already started keeps the one it started under,
@@ -158,6 +160,41 @@ impl Decompressor {
         dict: &DecodeDict,
     ) -> Result<Vec<u8>, String> {
         self.decompress_vec(src, Some(dict))
+    }
+
+    /// Decompress `src`, whole, into `dst` and return the content's length
+    /// (ZSTD_decompressDCtx with `dst.len()` as its capacity). The frames,
+    /// skippable ones included, decode as `decompress` decodes them, each
+    /// from the decompressor's dictionary if it has one, straight into
+    /// `dst`, which holds their history: no window buffer, no copy out.
+    ///
+    /// A frame whose Frame_Content_Size is more than what is left of `dst`
+    /// fails at its header; one without fails where its content runs past
+    /// the end of `dst`. A frame whose Window_Size is above the limit
+    /// `set_window_log_max` sets fails at its header, unless it has a
+    /// Frame_Content_Size and `src` holds all of it, the verdict
+    /// `decompress_stream` gives on all of `src` and `dst` in one call.
+    ///
+    /// Bytes of `dst` past the content may be written too, and after an
+    /// error any of `dst` may have been. It resets the streaming state
+    /// before decoding and again after, as `decompress` does.
+    pub fn decompress_to_slice(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
+        self.reset();
+        let dict = self.dict.as_ref();
+        let mut out = SliceOut {
+            dst,
+            pos: 0,
+            prefix: Prefix {
+                start: 0,
+                window: 0,
+            },
+            dict: dict.map_or(&[], DecodeDict::content),
+            window_max: self.window_max,
+        };
+        let result = decode_frames(&mut self.dec, src, dict, &mut out).map(|()| out.pos);
+        // An error leaves the frame decoder inside a frame.
+        self.reset();
+        Ok(result?)
     }
 
     /// `decompress_with_dict` into `dst`, which it clears and fills as
@@ -399,34 +436,43 @@ impl Decompressor {
         }
     }
 
-    /// ZSTD_decompressStream's window limit, on the frame just started:
-    /// refuse a Window_Size above `window_max`, unless the frame decodes in
-    /// one pass, as libzstd decodes it with ZSTD_decompress_usingDDict
-    /// then: its Frame_Content_Size fits in `room`, the output the call
-    /// has, and `input`, the call's input from the frame's start, holds the
-    /// whole frame (`holds_frame`). `input` is empty for a header that came
-    /// in pieces, where libzstd's walk starts inside the header and fails.
-    /// The verdict comes before the frame's first block, so before the ring
-    /// takes memory for it.
+    /// `admit_frame` on the frame just started. `input` is empty for a
+    /// header that came in pieces, where libzstd's walk starts inside the
+    /// header and fails. The verdict comes before the frame's first block,
+    /// so before the ring takes memory for it.
     fn admit(&mut self, input: &[u8], room: usize) -> Result<(), DecodeError> {
         let (frame, _) = self.dec.frame_start();
-        let window = frame.window as u64;
-        if window <= self.window_max
-            || frame.content_size.is_some_and(|fcs| fcs <= room as u64) && holds_frame(input)
-        {
-            return Ok(());
-        }
-        Err(format!(
-            "Window size {} too large, the streaming limit is {}",
-            window, self.window_max
-        )
-        .into())
+        admit_frame(frame, self.window_max, input, room)
     }
 
     /// The input bytes it takes to finish the current unit, at least 1.
     fn hint(&self) -> usize {
         (self.dec.unit_len(&self.unit) - self.unit.len()).max(1)
     }
+}
+
+/// ZSTD_decompressStream's window limit, on `frame`: refuse a Window_Size
+/// above `window_max`, unless the frame decodes in one pass, as libzstd
+/// decodes it with ZSTD_decompress_usingDDict then: its Frame_Content_Size
+/// fits in `room`, the output the call has, and `input`, the call's input
+/// from the frame's start, holds the whole frame (`holds_frame`).
+fn admit_frame(
+    frame: &Frame,
+    window_max: u64,
+    input: &[u8],
+    room: usize,
+) -> Result<(), DecodeError> {
+    let window = frame.window as u64;
+    if window <= window_max
+        || frame.content_size.is_some_and(|fcs| fcs <= room as u64) && holds_frame(input)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Window size {} too large, the streaming limit is {}",
+        window, window_max
+    )
+    .into())
 }
 
 /// `ZSTD_WINDOWLOG_ABSOLUTEMIN`, the least `ZSTD_d_windowLogMax`.
@@ -650,6 +696,66 @@ impl Ring {
     }
 }
 
+/// `Decompressor::decompress_to_slice`'s output: frames decode straight
+/// into `dst`, each block after the last, so a frame's history is all in
+/// it, and no block writes past its end.
+struct SliceOut<'d> {
+    dst: &'d mut [u8],
+    /// How much of `dst` the frames have decoded to.
+    pos: usize,
+    /// The current frame's.
+    prefix: Prefix,
+    /// The dictionary content every frame's history starts with, empty
+    /// without a dictionary.
+    dict: &'d [u8],
+    /// The decompressor's window limit (`admit_frame`).
+    window_max: u64,
+}
+
+impl FrameOut for SliceOut<'_> {
+    fn start(&mut self, window: usize, _content_size: Option<u64>) {
+        self.prefix = Prefix {
+            start: self.pos,
+            window,
+        };
+    }
+
+    fn block_dst(&mut self) -> Result<(Dst, ExtHistory), DecodeError> {
+        let Prefix { start, window } = self.prefix;
+        let dst = Dst {
+            // SAFETY: `start <= pos <= dst.len()`.
+            base: unsafe { self.dst.as_mut_ptr().add(start) },
+            op: self.pos - start,
+            window,
+            end: self.dst.len() - start,
+        };
+        Ok((dst, ExtHistory::dict(self.dict)))
+    }
+
+    unsafe fn commit(&mut self, end: usize) -> &[u8] {
+        let from = self.pos;
+        self.pos = self.prefix.start + end;
+        &self.dst[from..self.pos]
+    }
+}
+
+impl OneShotOut for SliceOut<'_> {
+    fn frame_started(
+        &mut self,
+        frame: &Frame,
+        input: &[u8],
+        _header_len: usize,
+    ) -> Result<(), DecodeError> {
+        let room = self.dst.len() - self.pos;
+        if let Some(fcs) = frame.content_size.filter(|&fcs| fcs > room as u64) {
+            return Err(
+                format!("{DST_TOO_SMALL}: frame content size {fcs}, {room} bytes left").into(),
+            );
+        }
+        admit_frame(frame, self.window_max, input, room)
+    }
+}
+
 /// A `Decompressor`'s `Ring` as the `FrameOut` of its frames, with the
 /// content of the dictionary they start from, empty without one.
 struct RingOut<'a> {
@@ -704,6 +810,7 @@ impl FrameOut for RingOut<'_> {
             base,
             op: ring.end,
             window: ring.window,
+            end: ring.end + BLOCK_ROOM,
         };
         Ok((dst, ext))
     }
